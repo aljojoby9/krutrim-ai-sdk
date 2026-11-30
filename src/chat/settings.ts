@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import type { ChatModelId } from '../models';
-import { krutrimErrorDataSchema } from '../error';
 
 export type { ChatModelId };
 
@@ -23,6 +22,36 @@ export type ChatSettings = {
    * Reasoning effort for reasoning models (provider-dependent).
    */
   reasoningEffort?: 'low' | 'medium' | 'high';
+
+  /**
+   * How to obtain schema-conforming JSON (`generateObject`, `streamObject`,
+   * `Output.object`).
+   * - `auto` (default): pick the strategy measured to work for this model
+   *   (see `getModelCapabilities`); falls back to `json_schema` when the
+   *   model was never probed.
+   * - `json_schema`: OpenAI-style `response_format: json_schema`.
+   * - `json_object`: `response_format: json_object` plus the schema in a
+   *   system message.
+   * - `tool`: force a single function call whose arguments are the object.
+   */
+  structuredOutputs?: 'auto' | 'json_schema' | 'json_object' | 'tool';
+
+  /**
+   * Request token usage in streams via `stream_options.include_usage`.
+   * Default: on when the probe measured it as supported for this model,
+   * otherwise off (the request is left unchanged).
+   */
+  streamUsage?: boolean;
+
+  /**
+   * Split inline `<think>…</think>` reasoning out of `content`.
+   * - `auto` (default): follow the measured reasoning format for this model.
+   * - `think-tags`: reasoning is wrapped in `<think>…</think>`.
+   * - `think-tags-implicit`: the chat template already opened `<think>`;
+   *   everything before the first `</think>` is reasoning.
+   * - `off`: leave content untouched.
+   */
+  extractReasoning?: 'auto' | 'think-tags' | 'think-tags-implicit' | 'off';
 };
 
 export const chatSettingsSchema = z.object({
@@ -31,7 +60,28 @@ export const chatSettingsSchema = z.object({
   reasoningEffort: z.enum(['low', 'medium', 'high']).nullish(),
   // snake_case passthrough for raw API fields if set via providerOptions
   reasoning_effort: z.enum(['low', 'medium', 'high']).nullish(),
+  structuredOutputs: z.enum(['auto', 'json_schema', 'json_object', 'tool']).nullish(),
+  streamUsage: z.boolean().nullish(),
+  extractReasoning: z
+    .enum(['auto', 'think-tags', 'think-tags-implicit', 'off'])
+    .nullish(),
 });
+
+const usageSchema = z
+  .object({
+    completion_tokens: z.number().nullish(),
+    prompt_tokens: z.number().nullish(),
+    total_tokens: z.number().nullish(),
+    prompt_tokens_details: z
+      .object({ cached_tokens: z.number().nullish() })
+      .nullish(),
+    completion_tokens_details: z
+      .object({ reasoning_tokens: z.number().nullish() })
+      .nullish(),
+  })
+  .nullish();
+
+export type ChatUsage = z.infer<typeof usageSchema>;
 
 export const chatResponseSchema = z.object({
   id: z.string().nullish(),
@@ -47,6 +97,7 @@ export const chatResponseSchema = z.object({
       message: z.object({
         content: z.string().nullish(),
         reasoning_content: z.string().nullish(),
+        reasoning: z.string().nullish(),
         refusal: z.string().nullish(),
         role: z.string().nullish(),
         tool_calls: z
@@ -64,13 +115,7 @@ export const chatResponseSchema = z.object({
       }),
     }),
   ),
-  usage: z
-    .object({
-      completion_tokens: z.number().nullish(),
-      prompt_tokens: z.number().nullish(),
-      total_tokens: z.number().nullish(),
-    })
-    .nullish(),
+  usage: usageSchema,
 });
 
 export const chatChunkSchema = z.union([
@@ -105,13 +150,15 @@ export const chatChunkSchema = z.union([
         index: z.number(),
       }),
     ),
-    usage: z
-      .object({
-        prompt_tokens: z.number().nullish(),
-        completion_tokens: z.number().nullish(),
-        total_tokens: z.number().nullish(),
-      })
+    usage: usageSchema,
+  }),
+  // In-stream error events. Not passthrough, so `'choices' in chunk` narrows.
+  z.object({
+    error: z
+      .union([
+        z.string(),
+        z.object({ message: z.string().optional() }).passthrough(),
+      ])
       .nullish(),
   }),
-  krutrimErrorDataSchema,
 ]);

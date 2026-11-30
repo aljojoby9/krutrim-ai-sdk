@@ -1,0 +1,67 @@
+# Re-measures Krutrim Cloud every night and fails when reality drifts from
+# the capability matrix bundled in src/capabilities.generated.ts.
+#
+# Setup: add a repository secret KRUTRIM_API_KEY (Settings → Secrets and
+# variables → Actions). Without it, only the keyless error-shape probes run.
+name: Nightly Krutrim probe
+
+on:
+  schedule:
+    - cron: '30 21 * * *' # 03:00 IST
+  workflow_dispatch:
+    inputs:
+      max_calls:
+        description: Hard cap on API calls
+        default: '250'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+
+      - name: Probe live API
+        env:
+          KRUTRIM_API_KEY: ${{ secrets.KRUTRIM_API_KEY }}
+        run: npm run probe -- --max-calls ${{ inputs.max_calls || '250' }} --max-tokens 200000
+
+      - name: Regenerate capability matrix
+        run: npm run gen:capabilities
+
+      - name: Replay tests against freshly recorded fixtures
+        run: npm test
+
+      - name: Upload report and fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: krutrim-probe-${{ github.run_id }}
+          path: |
+            probe/
+            tests/fixtures/live/
+            src/capabilities.generated.ts
+
+      - name: Fail on capability drift
+        env:
+          HAS_KEY: ${{ secrets.KRUTRIM_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "No KRUTRIM_API_KEY secret: keyless run, drift check skipped."
+            exit 0
+          fi
+          # probedAt changes every run; only verdict changes count as drift.
+          if ! git diff --quiet -I '"probedAt"' -- src/capabilities.generated.ts; then
+            echo "::error::Measured Krutrim capabilities changed. Download the artifact, review probe/REPORT.md, and commit the regenerated files."
+            git diff -I '"probedAt"' -- src/capabilities.generated.ts
+            exit 1
+          fi
+          echo "No drift."

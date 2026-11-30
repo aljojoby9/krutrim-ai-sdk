@@ -1,0 +1,37 @@
+{
+  "meta": {
+    "source": "live",
+    "recordedAt": "2026-11-30T17:02:39.468Z",
+    "feature": "errors",
+    "model": "bad_key_chat"
+  },
+  "request": {
+    "method": "POST",
+    "url": "https://cloud.olakrutrim.com/v1/chat/completions",
+    "headers": {
+      "content-type": "application/json",
+      "authorization": "Bearer <redacted>"
+    },
+    "body": {
+      "model": "Krutrim-2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 8
+    }
+  },
+  "response": {
+    "status": 401,
+    "statusText": "",
+    "headers": {
+      "cache-control": "max-age=0, no-cache, no-store",
+      "content-type": "text/plain; charset=utf-8",
+      "pragma": "no-cache",
+      "x-accel-buffering": "no"
+    },
+    "body": "{\"message\":{\"Heading\":\"Session Expired\",\"message\":\"Your session has expired due to inactivity. Please log in again to access Krutrim Cloud Console.\",\"CTA\":\"Log In\"}}"
+  }
+}

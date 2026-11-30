@@ -1,55 +1,83 @@
-import { createJsonErrorResponseHandler } from '@ai-sdk/provider-utils';
+import { APICallError } from '@ai-sdk/provider';
+import {
+  extractResponseHeaders,
+  type ResponseHandler,
+} from '@ai-sdk/provider-utils';
 import { z } from 'zod';
 
 /**
- * Flexible error payload — Krutrim surfaces both OpenAI-style and
- * Language Labs-style error bodies.
+ * Error payloads Krutrim Cloud is known to return.
+ *
+ * Observed on the wire (see tests/fixtures/live/errors/):
+ * - `{"message":"Authorization header is missing"}` (400, text/plain)
+ * - `{"message":{"Heading":"Session Expired","message":"…","CTA":"Log In"}}`
+ *   for an invalid API key (401, text/plain)
+ * plus OpenAI-style `{"error":{"message":…}}` and Language Labs
+ * `{"detail":{"info":…}}` bodies.
  */
-export const krutrimErrorDataSchema = z.object({
-  error: z
-    .union([
-      z.string(),
-      z.object({
-        message: z.string().optional(),
-        type: z.string().optional(),
-        code: z.union([z.string(), z.number()]).optional(),
-        param: z.string().nullable().optional(),
-      }),
-    ])
-    .optional(),
-  message: z.string().optional(),
-  status: z.union([z.string(), z.number()]).optional(),
-  detail: z
-    .object({
-      info: z.string().optional(),
-    })
-    .passthrough()
-    .optional(),
-  // OpenAI-compatible sometimes nests differently
-  code: z.union([z.string(), z.number()]).optional(),
-});
+export const krutrimErrorDataSchema = z
+  .object({
+    error: z
+      .union([
+        z.string(),
+        z
+          .object({
+            message: z.string().optional(),
+            type: z.string().nullish(),
+            code: z.union([z.string(), z.number()]).nullish(),
+            param: z.string().nullish(),
+          })
+          .passthrough(),
+      ])
+      .nullish(),
+    message: z
+      .union([
+        z.string(),
+        z
+          .object({
+            Heading: z.string().optional(),
+            message: z.string().optional(),
+            CTA: z.string().optional(),
+          })
+          .passthrough(),
+      ])
+      .nullish(),
+    status: z.union([z.string(), z.number()]).nullish(),
+    detail: z
+      .union([
+        z.string(),
+        z.object({ info: z.string().optional() }).passthrough(),
+        z.array(z.unknown()),
+      ])
+      .nullish(),
+    code: z.union([z.string(), z.number()]).nullish(),
+  })
+  .passthrough();
 
 export type KrutrimErrorData = z.infer<typeof krutrimErrorDataSchema>;
 
-function extractRawMessage(data: KrutrimErrorData): string {
-  if (typeof data.error === 'string' && data.error.length > 0) {
-    return data.error;
-  }
-  if (
-    data.error &&
-    typeof data.error === 'object' &&
-    typeof data.error.message === 'string' &&
-    data.error.message.length > 0
-  ) {
+/** Pull the most specific human-readable message out of any known shape. */
+export function extractKrutrimErrorMessage(data: KrutrimErrorData): string {
+  if (typeof data.error === 'string' && data.error.length > 0) return data.error;
+  if (data.error && typeof data.error === 'object' && data.error.message) {
     return data.error.message;
   }
   if (typeof data.message === 'string' && data.message.length > 0) {
     return data.message;
   }
-  if (data.detail?.info) {
+  if (data.message && typeof data.message === 'object') {
+    const { Heading, message } = data.message;
+    if (Heading && message) return `${Heading}: ${message}`;
+    if (message || Heading) return (message ?? Heading)!;
+  }
+  if (typeof data.detail === 'string' && data.detail.length > 0) return data.detail;
+  if (data.detail && !Array.isArray(data.detail) && typeof data.detail === 'object' && data.detail.info) {
     return data.detail.info;
   }
-  return 'Unknown Krutrim API error';
+  if (Array.isArray(data.detail) && data.detail.length > 0) {
+    return JSON.stringify(data.detail);
+  }
+  return '';
 }
 
 /**
@@ -67,8 +95,14 @@ export function enhanceKrutrimErrorMessage(
     lower.includes('unauthorized') ||
     lower.includes('invalid api key') ||
     lower.includes('authentication') ||
+    lower.includes('authorization header') ||
     lower.includes('api key')
   ) {
+    if (lower.includes('session expired') || lower.includes('session has expired')) {
+      tips.push(
+        'Krutrim Cloud answers an invalid, revoked or mistyped API key with this "Session Expired" console message — it is not about a browser session.',
+      );
+    }
     tips.push(
       'Check KRUTRIM_API_KEY or KRUTRIM_CLOUD_API_KEY (console: https://cloud.olakrutrim.com).',
       'Keys can be regenerated under Key Management → Model API Keys.',
@@ -139,7 +173,58 @@ export function enhanceKrutrimErrorMessage(
   return `${rawMessage}\n\n💡 Krutrim tips:\n${tips.map((t) => `  • ${t}`).join('\n')}`;
 }
 
-export const krutrimFailedResponseHandler = createJsonErrorResponseHandler({
-  errorSchema: krutrimErrorDataSchema,
-  errorToMessage: (data) => enhanceKrutrimErrorMessage(extractRawMessage(data)),
-});
+function fallbackMessage(statusCode: number, statusText: string): string {
+  // Krutrim's edge sends no reason phrase, so statusText is usually "".
+  return statusText || `Krutrim API error (HTTP ${statusCode})`;
+}
+
+/**
+ * Failed-response handler for every Krutrim endpoint.
+ *
+ * Unlike `createJsonErrorResponseHandler`, this never drops the server's
+ * message when the body does not match a schema, accepts the text/plain
+ * bodies Krutrim actually sends, and passes the HTTP status into the
+ * guidance so status-based tips fire.
+ */
+export const krutrimFailedResponseHandler: ResponseHandler<APICallError> = async ({
+  response,
+  url,
+  requestBodyValues,
+}) => {
+  const responseHeaders = extractResponseHeaders(response);
+  const responseBody = await response.text();
+  const statusCode = response.status;
+
+  let data: KrutrimErrorData | undefined;
+  let raw = '';
+  if (responseBody.trim() !== '') {
+    try {
+      const parsed = krutrimErrorDataSchema.safeParse(JSON.parse(responseBody));
+      if (parsed.success) {
+        data = parsed.data;
+        raw = extractKrutrimErrorMessage(parsed.data);
+      }
+    } catch {
+      // Not JSON: an HTML error page or plain text from the edge.
+    }
+    if (!raw) {
+      raw = responseBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+    }
+  }
+
+  return {
+    responseHeaders,
+    value: new APICallError({
+      message: enhanceKrutrimErrorMessage(
+        raw || fallbackMessage(statusCode, response.statusText),
+        statusCode,
+      ),
+      url,
+      requestBodyValues,
+      statusCode,
+      responseHeaders,
+      responseBody,
+      data,
+    }),
+  };
+};

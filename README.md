@@ -162,9 +162,71 @@ const krutrim = createKrutrim({
 
 ---
 
+## Measured, not guessed
+
+Most providers hard-code what each model can do. This one measures it.
+
+`npm run probe` sends raw requests to the live Krutrim API for every model × feature (plain, streaming, streamed usage, tools, `tool_choice`, streamed tool calls, `json_schema`, `json_object`, reasoning format, `reasoning_effort`, image input), records every exchange as a fixture in `tests/fixtures/live/`, and writes the verdicts to `probe/REPORT.md` and `src/capabilities.generated.ts`. A nightly workflow re-runs it and fails when Krutrim's behaviour drifts.
+
+> **Status:** the authenticated probe has not been run for this release yet, so the bundled matrix is empty and every model uses OpenAI-compatible defaults. Only the keyless error probes have run — see [`probe/REPORT.md`](probe/REPORT.md).
+
+What the SDK does with the measurements:
+
+| If the probe measured… | the SDK… |
+| --- | --- |
+| `json_schema` ignored/rejected, forced tool calls work | gets structured output via a forced `json` tool call (also for `streamObject`) |
+| only `json_object` works | uses JSON mode and puts the schema in a system message |
+| usage only arrives with `stream_options.include_usage` | sends it, so `streamText` usage is populated |
+| reasoning arrives inline as `<think>…</think>` | splits it into AI SDK reasoning parts (stream-safe across chunk boundaries) |
+| image input or tools not supported | adds a warning instead of failing silently |
+| `reasoning_effort` rejected | drops it with a warning |
+
+```ts
+import { getModelCapabilities, CAPABILITIES_PROBED_AT } from 'krutrim-ai-sdk';
+
+getModelCapabilities('Krutrim-2'); // undefined until probed; then { jsonSchema: 'yes', tools: 'ignored', … }
+
+// Override any automatic choice per model or per call:
+krutrim('DeepSeek-R1', {
+  structuredOutputs: 'tool',            // 'auto' | 'json_schema' | 'json_object' | 'tool'
+  extractReasoning: 'think-tags-implicit', // 'auto' | 'think-tags' | 'think-tags-implicit' | 'off'
+  streamUsage: true,
+});
+```
+
+### Indic token cost
+
+Indic scripts usually cost more tokens than English for the same sentence. `npm run bench:tokens` measures that from real `usage.prompt_tokens` on parallel FLORES-200 sentences, fits a per-script rate, and reports the held-out error. The estimator uses only those measurements and returns `undefined` rather than guess:
+
+```ts
+import { estimateTokens, estimateInputCostINR } from 'krutrim-ai-sdk';
+
+estimateTokens('भारत एक विशाल देश है', { model: 'Krutrim-2' });
+// → { tokens: number | undefined, scripts: { Devanagari: 20 }, unmeasuredScripts: [...] }
+
+estimateInputCostINR(longPrompt, { model: 'Krutrim-2', inputPricePerMillionTokensINR: 50 }); // price from your console
+```
+
+### Quality numbers
+
+`npm run bench:generate -- --task translation|transliteration|stt-roundtrip` produces outputs on public test sets (FLORES-200 devtest, Aksharantar). `npm run bench:score` grades them with **sacrebleu** (chrF++, spBLEU) and **jiwer** (CER/WER), and writes `bench/RESULTS.md`. No quality claim in this README is made without a number from that file.
+
+### Running the probe and benchmarks
+
+```bash
+echo "KRUTRIM_API_KEY=..." > .env            # gitignored, read by the scripts, never printed
+npm run probe -- --dry-run                   # list planned calls
+npm run probe -- --max-calls 250             # ≈250 small requests; hard caps on calls and tokens
+npm run gen:capabilities && npm test         # regenerate the matrix, replay the new fixtures
+pip install -r scripts/bench/requirements.txt
+npm run bench:tokens && npm run bench:generate -- --task translation && npm run bench:score
+```
+
+---
+
 ## Supported models
 
-IDs follow the [Krutrim Model Catalogue](https://docs.cloud.olakrutrim.com/basics/ai-studio/model-catalogue). Confirm in the console if a call returns “invalid model”.
+IDs follow the [Krutrim Model Catalogue](https://docs.cloud.olakrutrim.com/basics/ai-studio/model-catalogue). This list is not yet verified against the live API: the probe checks every ID and reports the ones that fail in `probe/REPORT.md`.
 
 ### Native Krutrim (highlight)
 
@@ -253,7 +315,8 @@ await generateText({
   prompt: 'आज मौसम बहुत सुहाना है।',
 });
 
-// Transliteration (chat-backed; same DX as Sarvam)
+// Transliteration — chat-backed (an LLM prompt, not a dedicated endpoint).
+// Accuracy is unmeasured until `bench:generate -- --task transliteration` runs.
 await generateText({
   model: krutrim.transliterate({ to: 'hi-IN', from: 'en-IN' }),
   prompt: 'namaste, aap kaise ho?',
@@ -359,7 +422,11 @@ npx tsx --env-file=.env examples/generate-text.ts
 - [ ] Official listing under AI SDK [community providers](https://ai-sdk.dev/providers/community-providers)
 - [ ] Image generation helpers (diffusion / multimodal)
 - [ ] AI SDK v7 (`LanguageModelV4`) track
-- [ ] More integration tests + sample apps (chat UI, voice)
+- [x] Live capability probe + recorded-fixture replay tests + nightly drift check
+- [x] Capability-aware structured output, streamed usage, `<think>` extraction
+- [x] Measured Indic token estimator; sacrebleu/jiwer benchmark harness
+- [ ] Publish first authenticated probe matrix and benchmark numbers
+- [ ] Sample apps (chat UI, voice)
 
 Vote with ⭐ and Issues — popular requests get prioritized.
 
